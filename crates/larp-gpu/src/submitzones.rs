@@ -13,10 +13,15 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -70,6 +75,98 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+}
+
+/// Diagnostic wall-time attribution (`LARP_CPU_PHASE_TIMES=1`, off by default).
+/// It partitions the leaf stages already marked below, independently of Tracy,
+/// so an ordinary release build gives a per-stage ms/frame account.
+const PHASES: usize = Place::FrameWait as usize + 1;
+const PHASE_NAMES: [&str; PHASES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush",
+    "snapshots", "pieces_send", "texture_send", "small_send", "card_before", "execute", "after",
+    "sync", "queue_call", "join_line", "most_wait", "land", "release", "present", "signal",
+    "wait", "frame_wait",
+];
+static PHASE_NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+static PHASE_CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+
+fn phase_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_CPU_PHASE_TIMES").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Running {
+    place: Place,
+    since: Instant,
+}
+
+fn credit(running: Running) {
+    let ns = running.since.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    PHASE_NS[running.place as usize].fetch_add(ns, Ordering::Relaxed);
+}
+
+fn start_place(place: Place) -> Running {
+    PHASE_CALLS[place as usize].fetch_add(1, Ordering::Relaxed);
+    Running { place, since: Instant::now() }
+}
+
+thread_local! {
+    /// The innermost running stage on this thread when `LARP_CPU_PHASE_TIMES` is on.
+    static PHASE_RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
+}
+
+fn phase_enter(place: Place) -> Option<Running> {
+    if !phase_enabled() {
+        return None;
+    }
+    let previous = PHASE_RUNNING.with(|cell| cell.borrow_mut().replace(start_place(place)));
+    // A nested place takes over the clock: credit the stage it interrupted up to
+    // now and resume that stage fresh when the nested place drops.
+    previous.inspect(|&running| credit(running));
+    previous
+}
+
+fn phase_to(place: Place) {
+    if !phase_enabled() {
+        return;
+    }
+    let previous = PHASE_RUNNING.with(|cell| cell.borrow_mut().replace(start_place(place)));
+    previous.inspect(|&running| credit(running));
+}
+
+fn phase_leave(previous: Option<Running>) {
+    if !phase_enabled() {
+        return;
+    }
+    PHASE_RUNNING.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(running) = slot.take() {
+            credit(running);
+        }
+        if let Some(mut resumed) = previous {
+            resumed.since = Instant::now();
+            *slot = Some(resumed);
+        }
+    });
+}
+
+/// Logs and resets the per-stage wall-time account. Called with the 5 s frame line.
+pub(crate) fn line(frames: f64) {
+    if !phase_enabled() || frames <= 0.0 {
+        return;
+    }
+    let mut text = String::new();
+    for i in 0..PHASES {
+        let ns = PHASE_NS[i].swap(0, Ordering::Relaxed);
+        let calls = PHASE_CALLS[i].swap(0, Ordering::Relaxed);
+        if ns != 0 || calls != 0 {
+            let _ = write!(text, " {}={:.3}ms/{:.1}", PHASE_NAMES[i], ns as f64 / 1e6 / frames, calls as f64 / frames);
+        }
+    }
+    tracing::info!(frames, "CPU phase wall time (LARP_CPU_PHASE_TIMES, exclusive ms/frame / calls/frame, all threads):{text}");
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -129,30 +226,34 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    previous: Option<Running>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let previous = phase_enter(place);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, previous };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, previous }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let previous = phase_enter(Place::Lock);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, previous };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, previous }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        phase_leave(self.previous.take());
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +268,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    phase_to(place);
     if !larp_tracy::ON {
         return;
     }

@@ -1,4 +1,4 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! Default-on `LARP_SUBMIT_AHEAD` (opt out with `=0`): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -49,17 +49,27 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+/// Whether an explicit switch value enables the feature (`1`, `on`, `true`).
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Default-on switch: unset or empty enables it, as do `1`/`on`/`true`.
+/// `0`/`off`/`false`/`no` and unrecognized values disable it.
+fn enabled_value(asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        None | Some("") => true,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) => opted_value(v),
+    }
+}
+
+/// Whether submit-ahead is active (default on; `LARP_SUBMIT_AHEAD=0` opts out).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !enabled_value(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref()) {
             return false;
         }
         if !crate::host::late() {
@@ -67,7 +77,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (LARP_SUBMIT_AHEAD, default on): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -312,7 +322,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, enabled_value, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -327,6 +337,18 @@ mod tests {
         assert!(!opted_value("false"));
         assert!(!opted_value(""));
         assert!(!opted_value("2"));
+    }
+
+    #[test]
+    fn submit_ahead_is_default_on_with_explicit_opt_out() {
+        assert!(enabled_value(None));
+        assert!(enabled_value(Some("")));
+        assert!(enabled_value(Some("1")));
+        assert!(enabled_value(Some(" on ")));
+        assert!(enabled_value(Some("TRUE")));
+        for off in ["0", "off", "OFF", "false", "no", "2", "garbage"] {
+            assert!(!enabled_value(Some(off)), "{off} should opt out");
+        }
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

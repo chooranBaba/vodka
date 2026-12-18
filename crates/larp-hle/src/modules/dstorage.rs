@@ -540,6 +540,8 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum empty command storage retained per lane after submit.
+const SUBMIT_KEEP_BYTES: usize = 16 << 10;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start_read` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -1131,7 +1133,7 @@ impl Lanes {
             stamp: Stamp::now(),
             at: Instant::now(),
         };
-        // Reuse the lane's allocation across batches (larpcity/larp #1984).
+        // Reuse the lane's allocation across batches (larpcity/larp #1984) up to SUBMIT_KEEP_BYTES.
         let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
         tracing::trace!(commands = batch.commands.len(), "dstorage: submit");
         for command in batch.commands.drain(..) {
@@ -1149,8 +1151,12 @@ impl Lanes {
             }
         }
         batch.destinations.clear();
+        // Discard only oversized empty storage, after releasing the producer lock.
+        let oversized = (batch.commands.capacity() > SUBMIT_KEEP_BYTES / size_of::<Command>())
+            .then(|| std::mem::take(&mut batch.commands));
         batch.limit = lane.room();
         drop(batch);
+        drop(oversized);
         lane.flush();
         stats::depth(self.publish_pressure().0);
     }
@@ -2730,6 +2736,25 @@ mod queue_tests {
             assert_eq!((job.seq, job.request.tag), (seq, seq));
             lanes.finish(&job, Ok(()));
         }
+    }
+
+    #[test]
+    fn submit_releases_oversized_storage_without_losing_reads() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let pending = Arc::clone(&lanes.lanes[&1].unsubmitted);
+        pending.lock().unwrap().commands.reserve(SUBMIT_KEEP_BYTES / size_of::<Command>() + 1);
+        push_read(&mut lanes, 1, 16_384);
+        {
+            let lane = &lanes.lanes[&1];
+            let batch = pending.lock().unwrap();
+            assert_eq!(batch.commands.capacity(), 0);
+            assert_eq!(batch.limit, lane.room());
+        }
+        push_read(&mut lanes, 1, 8192);
+        let reads = &lanes.lanes[&1].reads;
+        assert_eq!(reads[0].1.source_size, 16_384);
+        assert_eq!(reads[1].1.source_size, 8192);
     }
 
     #[test]

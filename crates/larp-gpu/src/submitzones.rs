@@ -89,18 +89,22 @@ pub(crate) enum Place {
     HeapCallback,
     HeapRecord,
     HeapRetire,
+    /// `queue::present`: waiting for submit-ahead to drain queued submissions.
+    PresentDrain,
+    /// `queue::present` after the drain: swap-chain present and its waits.
+    PresentHost,
 }
 
 /// Diagnostic wall-time attribution (`LARP_CPU_PHASE_TIMES=1`, off by default).
 /// It partitions the leaf stages already marked below, independently of Tracy,
 /// so an ordinary release build gives a per-stage ms/frame account.
-const PHASES: usize = Place::HeapRetire as usize + 1;
+const PHASES: usize = Place::PresentHost as usize + 1;
 const PHASE_NAMES: [&str; PHASES] = [
     "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush",
     "snapshots", "pieces_send", "texture_send", "small_send", "card_before", "execute", "after",
     "sync", "queue_call", "join_line", "most_wait", "land", "release", "present", "signal",
     "wait", "frame_wait", "heap_send", "copy_flush", "copy_signal", "heap_take", "heap_coalesce",
-    "heap_writers", "heap_callback", "heap_record", "heap_retire",
+    "heap_writers", "heap_callback", "heap_record", "heap_retire", "present_drain", "present_host",
 ];
 static PHASE_NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static PHASE_CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
@@ -242,6 +246,8 @@ fn of(place: Place) -> Zone {
         Place::HeapCallback => at!("heap: build copy entries"),
         Place::HeapRecord => at!("heap: CopyBatch record"),
         Place::HeapRetire => at!("heap: retire tail"),
+        Place::PresentDrain => at!("present: drain submit-ahead"),
+        Place::PresentHost => at!("present: host present"),
     })
 }
 

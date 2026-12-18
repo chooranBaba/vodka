@@ -1319,7 +1319,21 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 // ranges a frame do not all contend on one global lock, and copies happen
 // outside the shard lock.
 // ---------------------------------------------------------------------------
-const SHARDS_MADE: usize = 8;
+/// Default producer shards for fed-heap announcements. More shards than the
+/// original eight keep the recording and submit-ahead threads from colliding
+/// on one shard mutex on 8C/16T CPUs; `LARP_HEAP_SHARDS` overrides for A/B.
+const SHARDS_MADE: usize = 16;
+
+fn shards_made() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_HEAP_SHARDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(SHARDS_MADE)
+            .clamp(1, MAX_SHARDS)
+    })
+}
 
 struct Shard {
     staging: Staging,
@@ -1731,7 +1745,7 @@ static CARDS_OWN_ANY: AtomicBool = AtomicBool::new(false);
 fn shards() -> &'static [Mutex<Shard>] {
     static SHARDS: OnceLock<Box<[Mutex<Shard>]>> = OnceLock::new();
     SHARDS.get_or_init(|| {
-        let n = SHARDS_MADE.min(MAX_SHARDS);
+        let n = shards_made().min(MAX_SHARDS);
         tracing::info!(shards = n, "the fed graphics heap: announcements through shards of their own");
         (0..n)
             .map(|_| {
@@ -2087,7 +2101,7 @@ impl WriterWaiters {
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
-    let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
+    let active_shards = &SHARD_WRITING[..shards_made().min(MAX_SHARDS)];
     let mut spins = 0u32;
     let busy = || {
         WRITING[generation].load(Ordering::Acquire) != 0

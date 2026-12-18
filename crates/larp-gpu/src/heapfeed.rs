@@ -1612,6 +1612,136 @@ fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] 
     &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)]
 }
 
+/// Helper threads for the final contiguous staging copy. The submit-ahead
+/// worker copies the first slice while up to two helpers copy disjoint slices
+/// of the same chunk. Only raw addresses and lengths cross threads; the main
+/// thread waits on a release/acquire counter before the staging cut is handed
+/// to the submission, so all bytes are visible before the GPU can read them.
+struct StagingPool {
+    state: std::sync::Mutex<StagingJob>,
+    work: std::sync::Condvar,
+    done: AtomicUsize,
+    helpers: usize,
+}
+
+#[derive(Default)]
+struct StagingJob {
+    generation: u64,
+    src: usize,
+    dst: usize,
+    bytes: usize,
+    helpers: usize,
+}
+
+impl StagingPool {
+    fn copy_part(src: usize, dst: usize, bytes: usize, part: usize, parts: usize) -> bool {
+        let per = bytes.div_ceil(parts).next_multiple_of(64);
+        let start = part * per;
+        if start >= bytes {
+            return false;
+        }
+        let len = per.min(bytes - start);
+        // SAFETY: caller gives disjoint subranges inside initialized readable
+        // source bytes and one exclusively owned writable staging cut.
+        unsafe { std::ptr::copy_nonoverlapping((src as *const u8).add(start), (dst as *mut u8).add(start), len) };
+        true
+    }
+
+    fn start(helpers: usize) -> Option<std::sync::Arc<Self>> {
+        let pool = std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StagingJob::default()),
+            work: std::sync::Condvar::new(),
+            done: AtomicUsize::new(0),
+            helpers,
+        });
+        for index in 0..2 {
+            let worker = pool.clone();
+            std::thread::Builder::new()
+                .name(format!("larp-heap-copy-{index}"))
+                .spawn(move || worker.worker(index))
+                .ok()?;
+        }
+        Some(pool)
+    }
+
+    fn worker(&self, index: usize) {
+        let mut seen = 0u64;
+        loop {
+            let (src, dst, bytes, helpers) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while state.generation == seen {
+                    state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                seen = state.generation;
+                (state.src, state.dst, state.bytes, state.helpers)
+            };
+            if index < helpers {
+                Self::copy_part(src, dst, bytes, index + 1, helpers + 1);
+                self.done.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    fn run(&self, src: *const u8, dst: *mut u8, bytes: usize) {
+        self.done.store(0, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.src = src as usize;
+            state.dst = dst as usize;
+            state.bytes = bytes;
+            state.helpers = self.helpers;
+        }
+        self.work.notify_all();
+        let pool = self.helpers + 1;
+        Self::copy_part(src as usize, dst as usize, bytes, 0, pool);
+        let mut spins = 0u32;
+        while self.done.load(Ordering::Acquire) != self.helpers {
+            if spins < 1024 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn helper_limit(asked: Option<&str>) -> usize {
+    match asked.map(str::trim).and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(1) => 1,
+        Some(n) if n >= 2 => 2,
+        _ => 2,
+    }
+}
+
+fn staging_pool() -> &'static Option<std::sync::Arc<StagingPool>> {
+    static POOL: OnceLock<Option<std::sync::Arc<StagingPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let helpers = helper_limit(std::env::var("LARP_HEAP_HELPERS").ok().as_deref());
+        if helpers == 0 {
+            return None;
+        }
+        let pool = StagingPool::start(helpers);
+        tracing::info!(helpers, available = pool.is_some(), requested = helpers, "heap staging copy helpers (LARP_HEAP_HELPERS)");
+        pool
+    })
+}
+
+/// Final copy into upload staging. Large chunks are split across helpers; below
+/// 64 KiB waking them costs more than the serial memcpy.
+fn copy_to_staging(src: *const u8, dst: *mut u8, bytes: usize) {
+    if bytes >= 64 << 10
+        && let Some(pool) = staging_pool().as_ref()
+    {
+        pool.run(src, dst, bytes);
+        return;
+    }
+    // SAFETY: caller's readable source and exclusively writable staging range.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
+}
+
 /// Coalesces one conflict-free epoch. Only the final contiguous copy of a
 /// chunk touches write-combined memory. GPU copies exclude alignment padding.
 #[allow(clippy::too_many_arguments)]
@@ -1711,7 +1841,7 @@ fn flush_sharded_batch(
         let dst = &mut data[..src.len()];
         // SAFETY: src is either the one snapshot or the complete assembled
         // chunk. The separate mapped cut has room for all padded blocks.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
+        copy_to_staging(src.as_ptr(), dst.as_mut_ptr().cast(), src.len());
         staging.taken(arena, number);
     }
     blocks.clear();

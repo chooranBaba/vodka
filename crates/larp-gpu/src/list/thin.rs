@@ -827,12 +827,13 @@ fn handoff(
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
 /// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
-///   only while translating a `required` recording for a blocked submission (or a
-///   recording a waiter is actively blocked on).
+///   6C/8C CPUs (#2091), with instant priority inheritance to `HIGHEST` (+2) only
+///   while translating a `required` recording for a blocked submission (or a
+///   recording a waiter is actively blocked on), so a translator carrying the
+///   submission critical path outranks every non-realtime title thread.
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `HIGHEST` (+2) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -869,8 +870,8 @@ impl PriorityMode {
         match self {
             Self::Normal => "normal",
             Self::NormalUnthrottled => "normal-unthrottled",
-            Self::Demand => "demand_above_normal",
-            Self::AboveNormal => "above_normal",
+            Self::Demand => "demand_high",
+            Self::AboveNormal => "high",
         }
     }
 }
@@ -933,7 +934,7 @@ fn duplicate_current_thread_handle() -> usize {
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
     };
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
@@ -943,7 +944,7 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = if above_normal { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }

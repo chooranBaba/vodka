@@ -345,10 +345,13 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-/// The most the card past its target but within budget asks for (far and middle
-/// bands thinned, the nearest whole).
-const CARD_OVER_MOST: u32 = 2;
-const RAISE_FRAMES: u32 = 8;
+/// The most the card past its target but within budget asks for: the farthest
+/// bands thinned by one level, the middle and nearest whole.
+const CARD_OVER_MOST: u32 = 1;
+/// Frames in a row under pressure before a level is taken (about a second at
+/// 30 fps): one level at a time lets the cache and heaps settle instead of
+/// thinning every band at once.
+const RAISE_FRAMES: u32 = 30;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -819,8 +822,10 @@ pub(crate) fn tight_budget() -> bool {
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// size: a card of 10 GB has about 9.) Set to 12 GiB so a 12 GB card,
+/// whose DXGI budget is about 10.5-11 GiB, gets the shared copies and the
+/// tight-budget policies its load near the target needs.
+const SHARE_UNDER: u64 = 12 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -1165,7 +1170,9 @@ mod tests {
         assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
         let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
         let over = Sample { refused: covered, card_floor: CARD_OVER_MOST, ..PRESSED };
-        assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
+        let raised: Vec<u32> = (p.level + 1..=CARD_OVER_MOST).collect();
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), raised);
+        assert_eq!(p.level, CARD_OVER_MOST);
     }
 
     #[test]
@@ -1202,7 +1209,8 @@ mod tests {
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
         let hot = Sample { refused: 5, pool_milli: 1000, ..OVER_TARGET };
-        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        let raised: Vec<u32> = (CARD_OVER_MOST + 1..=MOST_PRESSURE).collect();
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * (MOST_PRESSURE - CARD_OVER_MOST)), raised);
         let levels = run(&mut p, OVER_TARGET, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
@@ -1215,8 +1223,8 @@ mod tests {
             for (used, floor) in [
                 (0, 0),
                 (f.target(), 0),
-                (f.target() + 1, 2),
-                (budget, 2),
+                (f.target() + 1, CARD_OVER_MOST),
+                (budget, CARD_OVER_MOST),
                 (budget + 1, 4),
             ] {
                 assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
@@ -1238,21 +1246,22 @@ mod tests {
             }
             assert!(run(&mut p, over, 10_000).is_empty());
             let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
-            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
-            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
+            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2, 1]);
+            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [0]);
         }
     }
 
     #[test]
     fn brief_budget_crossings_reset_the_raise_and_recovery_timers() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1, 2]);
+        assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES), [1]);
         let over = Sample { card_floor: MOST_PRESSURE, ..CALM };
         for _ in 0..10 {
             assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
             assert_eq!(p.step(OVER_TARGET), None);
         }
-        assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
+        let raised: Vec<u32> = (CARD_OVER_MOST + 1..=MOST_PRESSURE).collect();
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * (MOST_PRESSURE - CARD_OVER_MOST)), raised);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
         assert_eq!(p.step(over), None);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());

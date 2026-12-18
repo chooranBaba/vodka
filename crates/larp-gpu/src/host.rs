@@ -3257,9 +3257,22 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Opt-in parsing for `LARP_DEFER_CLOSE`: true only for an explicit
+/// `1`/`true`/`on`/`yes` (case-insensitive). Unset, `0`, `false`, `off`, `no`
+/// or an unrecognized value close the native list eagerly on the recording
+/// worker instead of parking it for the submitting thread.
+fn parse_defer_close(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+/// Whether title recording workers park their native list open for the
+/// submitter. Default off: eager worker close lets the recording workers call
+/// `ID3D12GraphicsCommandList::Close` in parallel and keeps that driver work
+/// off the serial `Host::submit` thread. `LARP_DEFER_CLOSE=1` restores the
+/// former parking behaviour for comparison.
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| default_enabled("LARP_DEFER_CLOSE"))
+    *DEFER.get_or_init(|| parse_defer_close(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
 }
 
 // A parked list stays appendable until the submitter has recorded its last
@@ -3574,6 +3587,21 @@ mod closing {
 
 fn default_enabled(key: &str) -> bool {
     !std::env::var(key).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+#[cfg(test)]
+mod defer_close_policy_tests {
+    use super::parse_defer_close;
+
+    #[test]
+    fn deferred_close_is_explicit_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("garbage")] {
+            assert!(!parse_defer_close(off), "expected eager worker close for {off:?}");
+        }
+        for on in ["1", "true", "TRUE", "on", " yes "] {
+            assert!(parse_defer_close(Some(on)), "expected deferred submitter close for {on:?}");
+        }
+    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -14053,10 +14081,11 @@ impl HostList {
         self.close_native();
     }
 
-    /// Finish the title's recording work on its worker. Keep a bounded
-    /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command unless `LARP_DEFER_CLOSE=0`
-    /// forces eager worker close.
+    /// Finish the title's recording work on its worker. Close eagerly on the
+    /// recording worker by default so `Host::submit` does not serialize
+    /// `ID3D12GraphicsCommandList::Close()` on the submitting thread. With
+    /// `LARP_DEFER_CLOSE=1`, keep a bounded number of native lists parked open
+    /// for the submitter to append maintenance commands before closing.
     pub(crate) fn close_title(&self) {
         self.prepare_close();
         let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();

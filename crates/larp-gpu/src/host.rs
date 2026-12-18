@@ -12997,15 +12997,18 @@ impl Host {
             // A deferred graphics scatter cannot overlap preparation. Let
             // the final drain coalesce those writes with the ones made here.
             if crate::heapfeed::queued() && !(prelude_sends.is_some() && heap_scatter_on()) {
-                crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                crate::submitzones::to(crate::submitzones::Place::HeapSend);
                 self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission, &mut copy_batch);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
             // Only large DMA is worth starting during CPU preparation.
             if copy_batch.flush_early() {
+                crate::submitzones::to(crate::submitzones::Place::CopyFlush);
                 copy_batch.publish(self, this_submission);
             }
         }
@@ -13302,13 +13305,16 @@ impl Host {
         }
         // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
+        crate::submitzones::to(crate::submitzones::Place::HeapSend);
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
+        crate::submitzones::to(crate::submitzones::Place::CopyFlush);
         copy_batch.flush(self, this_submission);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
+        crate::submitzones::to(crate::submitzones::Place::CopySignal);
         crate::heapfeed::cut(this_submission);
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.

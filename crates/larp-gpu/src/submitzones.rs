@@ -75,17 +75,24 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    // Finer split of the former composite `SmallSend` stage.
+    /// `Host::heap_send`: fed graphics-heap uploads.
+    HeapSend,
+    /// Final `CopyBatch::flush` (including any early flush).
+    CopyFlush,
+    /// `signal_copies`, sparse tile sends and alias-pool sends before `CardBefore`.
+    CopySignal,
 }
 
 /// Diagnostic wall-time attribution (`LARP_CPU_PHASE_TIMES=1`, off by default).
 /// It partitions the leaf stages already marked below, independently of Tracy,
 /// so an ordinary release build gives a per-stage ms/frame account.
-const PHASES: usize = Place::FrameWait as usize + 1;
+const PHASES: usize = Place::CopySignal as usize + 1;
 const PHASE_NAMES: [&str; PHASES] = [
     "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush",
     "snapshots", "pieces_send", "texture_send", "small_send", "card_before", "execute", "after",
     "sync", "queue_call", "join_line", "most_wait", "land", "release", "present", "signal",
-    "wait", "frame_wait",
+    "wait", "frame_wait", "heap_send", "copy_flush", "copy_signal",
 ];
 static PHASE_NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static PHASE_CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
@@ -218,6 +225,9 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::HeapSend => at!("submit: heap_send"),
+        Place::CopyFlush => at!("submit: final copy flush"),
+        Place::CopySignal => at!("submit: copy signals and tile sends"),
     })
 }
 

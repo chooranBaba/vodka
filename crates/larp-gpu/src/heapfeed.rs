@@ -356,7 +356,21 @@ struct Heap {
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
 /// upload staging (`heapfeed` small-write coalescer).
-const SMALL_MAX: usize = 4096;
+const SMALL_MAX: usize = 8192;
+
+/// Largest write snapshotted into cached-RAM scratch instead of copied directly
+/// into upload staging. `LARP_HEAP_SMALL_MAX` overrides (256..=65535 bytes) so
+/// one binary can A/B the old 4096 threshold against 8192.
+fn small_max() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_HEAP_SMALL_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(SMALL_MAX)
+            .clamp(256, u16::MAX as usize)
+    })
+}
 /// Copy-queue default maximum gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
@@ -368,7 +382,22 @@ const COALESCE_GAP: u64 = 2048;
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum cached-RAM scratch buffered per shard between submissions before
 /// falling back to the unlocked direct staging path for that piece.
-const SHARD_SCRATCH_CAP: usize = 1 << 20;
+const SHARD_SCRATCH_CAP: usize = 2 << 20;
+
+/// Per-shard cached-RAM scratch cap. Default doubled from 1 to 2 MiB so the
+/// larger `small_max()` writes stay on the lock-light snapshot path.
+/// `LARP_HEAP_SCRATCH_KB` overrides (64 KiB..=16 MiB).
+fn shard_scratch_cap() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_HEAP_SCRATCH_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+            .unwrap_or(SHARD_SCRATCH_CAP)
+            .clamp(64 << 10, 16 << 20)
+    })
+}
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
@@ -642,8 +671,8 @@ fn assemble_block_with<'a, W: SmallEntry>(
     // write starting within SMALL_MAX bytes of the window can reach it
     // from the left. Keep the full group for retries and queue sequencing.
     debug_assert!(group.is_sorted_by_key(|w| w.at()));
-    debug_assert!(group.iter().all(|w| w.len() as usize <= SMALL_MAX));
-    let floor = span_start.saturating_sub(SMALL_MAX as u64);
+    debug_assert!(group.iter().all(|w| w.len() as usize <= small_max()));
+    let floor = span_start.saturating_sub(small_max() as u64);
     let first = if group.first().is_some_and(|w| w.at() < floor) {
         group.partition_point(|w| w.at() < floor)
     } else {
@@ -1175,7 +1204,7 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        if coalesce_on() && byte_len <= small_max() {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
@@ -1847,7 +1876,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // cached-RAM scratch buffer under its uncontended lock, zero
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
-                if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                if coalesce && byte_len <= small_max() && s.scratch.len() + byte_len <= shard_scratch_cap() {
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
@@ -3789,8 +3818,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         clear_submit_batch(writes);
         for buf in scratch_pool.iter_mut() {
             buf.clear();
-            if buf.capacity() > SHARD_SCRATCH_CAP {
-                buf.shrink_to(SHARD_SCRATCH_CAP / 2);
+            if buf.capacity() > shard_scratch_cap() {
+                buf.shrink_to(shard_scratch_cap() / 2);
             }
         }
         if block_buf.capacity() > CHUNK_BUDGET {

@@ -3645,6 +3645,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
+    crate::submitzones::to(crate::submitzones::Place::HeapTake);
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3689,6 +3690,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     };
+    crate::submitzones::to(crate::submitzones::Place::HeapCoalesce);
     let mut chunks = CHUNKS.take();
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
@@ -3803,6 +3805,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     drop(sc);
     drop(made);
+    crate::submitzones::to(crate::submitzones::Place::HeapWriters);
     writers_done(generation);
     if queued.is_empty() {
         CHUNKS.set(chunks);
@@ -3812,6 +3815,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if crate::cardzones::times() {
         lie(&queued, &chunks);
     }
+    crate::submitzones::to(crate::submitzones::Place::HeapCallback);
     const STACK_COPIES: usize = 128;
     if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
@@ -3832,6 +3836,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             std::slice::from_raw_parts(stack.as_ptr().cast::<CopyUp<&ID3D12Resource>>(), queued.len())
         };
         send(copies);
+        crate::submitzones::to(crate::submitzones::Place::HeapRetire);
     } else {
         let copies: Vec<_> = queued
             .iter()
@@ -3845,6 +3850,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             })
             .collect();
         send(&copies);
+        crate::submitzones::to(crate::submitzones::Place::HeapRetire);
     }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

@@ -10011,6 +10011,7 @@ impl Host {
             if batch.contains(CopyClass::Heap) {
                 batch.flush(self, number);
             }
+            crate::submitzones::to(crate::submitzones::Place::HeapRecord);
             batch.record(self, copies, false);
         });
     }

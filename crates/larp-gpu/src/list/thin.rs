@@ -1738,7 +1738,10 @@ fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usiz
     } else if logical <= 8 {
         3
     } else {
-        (logical / 2).min(8)
+        // Cap at 6 so 8C/16T runs 8 subrender recorders plus 6 translators
+        // (14 threads), leaving headroom for main, submit, DirectStorage,
+        // audio and GPU driver threads.
+        (logical / 2).min(6)
     }
 }
 
@@ -3287,9 +3290,15 @@ mod scheduler_tests {
 
     #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
-        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
-            (16, 8, 8), (24, 12, 8)]
-        {
+        for (logical, physical, expected) in [
+            (6, 6, 2),
+            (8, 4, 2),
+            (8, 8, 3),
+            (10, 5, 5),
+            (12, 6, 6),
+            (16, 8, 6),
+            (24, 12, 6),
+        ] {
             assert_eq!(threads_for(logical, physical, None), expected);
             assert_eq!(threads_for(logical, physical, Some(7)), 7);
         }

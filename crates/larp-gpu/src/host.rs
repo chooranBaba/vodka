@@ -10567,12 +10567,20 @@ impl Host {
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         #[derive(Clone, Copy)]
+<<<<<<< ours
         enum ResolvedOp<'a> {
+=======
+        enum ResolvedOp {
+>>>>>>> theirs
             Upload { op_idx: usize, into: usize },
             GpuUpload { prepared: &'a crate::detile_gpu::Prepared, subresource: u32, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
-        let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        // Visibility-only batches still need final transitions, but no copy scratch.
+        let mut resolved = Vec::new();
+        if ops.iter().any(|op| !matches!(op, Op::Shows { .. })) {
+            resolved.reserve(ops.len());
+        }
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
@@ -10608,13 +10616,15 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
+                let states = if resolved.is_empty() { 0 } else { seen.len() };
+                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; states];
                 let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                // Each wave is a contiguous range of resolved operations.
+                let mut wave_start = 0;
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
+                                  wave_ops: &[ResolvedOp],
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
@@ -10628,12 +10638,16 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
+<<<<<<< ours
                     // Only private scratch writes can move ahead. Keep the
                     // existing wave boundaries and all texture copies in order.
                     crate::detile_gpu::record_wave(&list, wave_ops, |rop| match *rop {
                         ResolvedOp::GpuUpload { prepared, .. } => Some(prepared),
                         _ => None,
                     }, |&rop| {
+=======
+                    for &rop in wave_ops {
+>>>>>>> theirs
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
@@ -10686,24 +10700,41 @@ impl Host {
                     });
                     wave_ops.clear();
                 };
-                for rop in resolved {
+                for (pos, &rop) in resolved.iter().enumerate() {
                     match rop {
                         ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(
+                                    &mut seen,
+                                    &mut wave_state,
+                                    &mut wave_touched,
+                                    &resolved[wave_start..pos],
+                                    &mut barriers,
+                                );
+                                wave_start = pos;
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
+<<<<<<< ours
                             wave_ops.push(rop);
+=======
+>>>>>>> theirs
                         }
-                        ResolvedOp::Copy { op_idx, from, into } => {
+                        ResolvedOp::Copy { from, into, .. } => {
                             let conflict = from == into
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(
+                                    &mut seen,
+                                    &mut wave_state,
+                                    &mut wave_touched,
+                                    &resolved[wave_start..pos],
+                                    &mut barriers,
+                                );
+                                wave_start = pos;
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -10715,11 +10746,10 @@ impl Host {
                                     wave_touched.push(into);
                                 }
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..], &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
